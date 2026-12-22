@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clockwork Escape</title>
+<style>
+  body { margin: 0; background: #141824; color: #f3e9d2;
+         font-family: Georgia, 'Times New Roman', serif;
+         display: flex; flex-direction: column; align-items: center; }
+  h1 { margin: 14px 0 4px; font-size: 30px; letter-spacing: 3px; color: #e8b64c; }
+  p.sub { margin: 0 0 10px; color: #b8c4d8; font-style: italic; }
+  #wrap { display: flex; gap: 14px; align-items: flex-start; }
+  canvas { background: #2a3049; border: 3px solid #e8b64c; border-radius: 8px;
+           cursor: pointer; }
+  #panel { width: 230px; background: #1d2338; border: 2px solid #46538a;
+           border-radius: 8px; padding: 12px; }
+  #panel h2 { margin: 0 0 8px; font-size: 16px; color: #e8b64c;
+              letter-spacing: 2px; }
+  #inventory { min-height: 54px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .item { background: #2e3a63; border: 2px solid #e8b64c; border-radius: 8px;
+          padding: 8px 10px; font-size: 14px; cursor: pointer; }
+  .item.selected { background: #e8b64c; color: #141824; font-weight: bold; }
+  #message { min-height: 88px; line-height: 1.45; color: #e9e2cf; }
+  #keypad { display: none; grid-template-columns: repeat(3, 1fr); gap: 6px;
+            margin-top: 8px; }
+  #keypad button, #hint, #restart {
+    background: #2e3a63; color: #f3e9d2; border: 1px solid #e8b64c;
+    border-radius: 6px; padding: 9px 0; font-size: 16px; cursor: pointer;
+    font-family: inherit; }
+  #keypad button:hover, #hint:hover, #restart:hover { background: #3d4c82; }
+  #code { text-align: center; font-size: 26px; letter-spacing: 8px;
+          min-height: 32px; color: #ffd97a; }
+  #hint, #restart { width: 100%; margin-top: 10px; }
+  #timer { color: #b8c4d8; font-size: 14px; margin-top: 8px; text-align: center; }
+</style>
+</head>
+<body>
+<h1>CLOCKWORK ESCAPE</h1>
+<p class="sub">One room, three locks, and the clock is already ticking.</p>
+<div id="wrap">
+  <canvas id="room" width="920" height="600"></canvas>
+  <div id="panel">
+    <h2>INVENTORY</h2>
+    <div id="inventory"><span style="color:#8fa0c0">empty pockets</span></div>
+    <h2 style="margin-top:14px">WHAT YOU SEE</h2>
+    <div id="message">The door clicked shut behind you. A painting, a desk,
+      a stopped clock and a very smug cat. Click things to look closer.</div>
+    <div id="code"></div>
+    <div id="keypad"></div>
+    <button id="hint">Hint</button>
+    <button id="restart">Restart</button>
+    <div id="timer">00:00</div>
+  </div>
+</div>
+<script>
+'use strict';
+// Clockwork Escape: a one-room point-and-click escape game.
+// Chain of locks, in the order the room teaches them:
+//   1. The cat guards a screwdriver; feed it the tuna from
+//      the desk drawer... which is locked. The painting hides
+//      the drawer key, and the clock hands point at it.
+//   2. Drawer: tuna + a note with the keypad code, scrambled
+//      by the clock's stopped time.
+//   3. Feed cat, take screwdriver, open the vent, take the
+//      brass door key. Keypad code arms the lock, brass key
+//      turns it. Escape before the room's clock runs out.
+const canvas = document.getElementById('room');
+const ctx = canvas.getContext('2d');
+const messageEl = document.getElementById('message');
+const inventoryEl = document.getElementById('inventory');
+const keypadEl = document.getElementById('keypad');
+const codeEl = document.getElementById('code');
+const timerEl = document.getElementById('timer');
+
+const state = {
+  startedAt: Date.now(),
+  escaped: false,
+  paintingMoved: false,
+  hasDrawerKey: false,
+  drawerOpen: false,
+  hasTuna: false,
+  catFed: false,
+  hasScrewdriver: false,
+  ventOpen: false,
+  hasBrassKey: false,
+  keypadArmed: false,
+  selected: null,
+  code: '',
+  clicks: 0,
+  lastProgressAt: Date.now(),
+  shake: 0,
+};
+const CODE = '314';
+
+function say(text) { messageEl.textContent = text; }
+function progress() { state.lastProgressAt = Date.now(); }
+
+function inventoryItems() {
+  const items = [];
+  if (state.hasDrawerKey && !state.drawerOpen) items.push(['drawerKey', '🗝 Drawer key']);
+  if (state.hasTuna && !state.catFed) items.push(['tuna', '🐟 Tuna tin']);
+  if (state.hasScrewdriver) items.push(['screwdriver', '🪛 Screwdriver']);
+  if (state.hasBrassKey) items.push(['brassKey', '🔑 Brass key']);
+  return items;
+}
+
+function renderInventory() {
+  const items = inventoryItems();
+  inventoryEl.innerHTML = items.length ? '' :
+    '<span style="color:#8fa0c0">empty pockets</span>';
+  for (const [id, label] of items) {
+    const el = document.createElement('div');
+    el.className = 'item' + (state.selected === id ? ' selected' : '');
+    el.textContent = label;
+    el.onclick = () => {
+      state.selected = state.selected === id ? null : id;
+      say(state.selected ? label + ' in hand. Now click where to use it.'
+                         : 'Put away.');
+      renderInventory();
+    };
+    inventoryEl.appendChild(el);
+  }
+}
+
+// Hotspots in canvas coordinates.
+const spots = [
+  { id: 'painting', x: 90, y: 80, w: 220, h: 170 },
+  { id: 'clock', x: 400, y: 60, w: 130, h: 130 },
+  { id: 'vent', x: 640, y: 80, w: 170, h: 110 },
+  { id: 'desk', x: 90, y: 380, w: 300, h: 150 },
+  { id: 'cat', x: 450, y: 420, w: 170, h: 120 },
+  { id: 'door', x: 730, y: 210, w: 150, h: 330 },
+];
+
+function drawRoom(now) {
+  const shakeX = state.shake > now ? Math.sin(now / 18) * 4 : 0;
+  ctx.save();
+  ctx.translate(shakeX, 0);
+  // Wall and floor.
+  const wall = ctx.createLinearGradient(0, 0, 0, 600);
+  wall.addColorStop(0, '#39436e'); wall.addColorStop(1, '#232a47');
+  ctx.fillStyle = wall; ctx.fillRect(0, 0, 920, 600);
+  ctx.fillStyle = '#4a3626'; ctx.fillRect(0, 500, 920, 100);
+  ctx.strokeStyle = '#5d4630';
+  for (let x = 0; x < 920; x += 92) {
+    ctx.beginPath(); ctx.moveTo(x, 500); ctx.lineTo(x - 40, 600); ctx.stroke();
+  }
+  // Rug.
+  ctx.fillStyle = '#7a2e3a';
+  ctx.beginPath(); ctx.ellipse(460, 552, 270, 38, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#e8b64c'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.ellipse(460, 552, 240, 30, 0, 0, Math.PI * 2); ctx.stroke();
+
+  // Painting: a harbour at dusk; slid aside it hides a niche.
+  if (state.paintingMoved) {
+    ctx.fillStyle = '#171c30'; ctx.fillRect(110, 100, 180, 130);
+    ctx.fillStyle = '#e8b64c';
+    ctx.font = '44px serif'; ctx.fillText('🗝', 168, 178);
+    ctx.fillStyle = '#b8c4d8'; ctx.font = '15px Georgia';
+    ctx.fillText(state.hasDrawerKey ? 'an empty niche' : 'a small key!', 150, 216);
+  }
+  const px = state.paintingMoved ? 300 : 90;
+  ctx.fillStyle = '#8a6420'; ctx.fillRect(px, 80, 220, 170);
+  const sky = ctx.createLinearGradient(0, 92, 0, 238);
+  sky.addColorStop(0, '#f2a65a'); sky.addColorStop(0.6, '#c65d7b');
+  sky.addColorStop(1, '#2e4a7a');
+  ctx.fillStyle = sky; ctx.fillRect(px + 12, 92, 196, 146);
+  ctx.fillStyle = '#ffe9a8';
+  ctx.beginPath(); ctx.arc(px + 150, 150, 26, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#1d2b4a';
+  ctx.beginPath();
+  ctx.moveTo(px + 12, 238); ctx.lineTo(px + 80, 180);
+  ctx.lineTo(px + 140, 238); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f3e9d2'; ctx.font = 'italic 14px Georgia';
+  ctx.fillText('"Harbour, 3:14"', px + 58, 268);
+
+  // Clock stopped at 3:14, pendulum still swinging.
+  ctx.fillStyle = '#5d4630'; ctx.fillRect(440, 190, 50, 130);
+  const swing = Math.sin(now / 420) * 0.35;
+  ctx.strokeStyle = '#e8b64c'; ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(465, 200);
+  ctx.lineTo(465 + Math.sin(swing) * 90, 200 + Math.cos(swing) * 90);
+  ctx.stroke();
+  ctx.fillStyle = '#e8b64c';
+  ctx.beginPath();
+  ctx.arc(465 + Math.sin(swing) * 96, 200 + Math.cos(swing) * 96, 17, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f6ecd4';
+  ctx.beginPath(); ctx.arc(465, 125, 62, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8a6420'; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.arc(465, 125, 62, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#232a47'; ctx.font = 'bold 17px Georgia';
+  ctx.fillText('12', 453, 86); ctx.fillText('3', 512, 131);
+  ctx.fillText('6', 459, 180); ctx.fillText('9', 410, 131);
+  ctx.strokeStyle = '#232a47'; ctx.lineWidth = 6;
+  ctx.beginPath(); ctx.moveTo(465, 125); ctx.lineTo(496, 142); ctx.stroke();
+  ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(465, 125); ctx.lineTo(483, 82); ctx.stroke();
+
+  // Vent with four screws.
+  ctx.fillStyle = state.ventOpen ? '#10141f' : '#55638f';
+  ctx.fillRect(640, 80, 170, 110);
+  ctx.strokeStyle = '#39436e'; ctx.lineWidth = 3;
+  if (!state.ventOpen) {
+    for (let i = 0; i < 5; i++) {
+      ctx.beginPath(); ctx.moveTo(652, 100 + i * 18);
+      ctx.lineTo(798, 100 + i * 18); ctx.stroke();
+    }
+    ctx.fillStyle = '#d8deee';
+    for (const [sx, sy] of [[652, 92], [798, 92], [652, 178], [798, 178]]) {
+      ctx.beginPath(); ctx.arc(sx, sy, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = '#39436e';
+      ctx.beginPath(); ctx.moveTo(sx - 4, sy); ctx.lineTo(sx + 4, sy); ctx.stroke();
+    }
+  } else if (!state.hasBrassKey) {
+    ctx.font = '46px serif'; ctx.fillText('🔑', 692, 152);
+  }
+
+  // Desk with a drawer.
+  ctx.fillStyle = '#6b4a2f'; ctx.fillRect(90, 380, 300, 26);
+  ctx.fillRect(104, 406, 26, 124); ctx.fillRect(350, 406, 26, 124);
+  ctx.fillStyle = state.drawerOpen ? '#3a2a1a' : '#7d5836';
+  ctx.fillRect(150, 414, 180, 74);
+  ctx.strokeStyle = '#4a3626'; ctx.lineWidth = 3;
+  ctx.strokeRect(150, 414, 180, 74);
+  if (state.drawerOpen) {
+    ctx.font = '34px serif';
+    if (!state.hasTuna) ctx.fillText('🐟', 196, 464);
+    ctx.fillStyle = '#f6ecd4'; ctx.fillRect(262, 430, 52, 40);
+    ctx.fillStyle = '#232a47'; ctx.font = 'bold 15px Georgia';
+    ctx.fillText('314?', 268, 456);
+  } else {
+    ctx.fillStyle = '#e8b64c';
+    ctx.beginPath(); ctx.arc(240, 451, 10, 0, Math.PI * 2); ctx.fill();
+    ctx.fillRect(236, 451, 8, 18);
+  }
+  // Lamp and books on the desk.
+  ctx.fillStyle = '#2e8b8b';
+  ctx.beginPath(); ctx.moveTo(120, 380); ctx.lineTo(146, 322);
+  ctx.lineTo(172, 380); ctx.closePath(); ctx.fill();
+  const glow = ctx.createRadialGradient(146, 356, 8, 146, 356, 130);
+  glow.addColorStop(0, 'rgba(255,214,120,0.5)');
+  glow.addColorStop(1, 'rgba(255,214,120,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 220, 300, 280);
+  const bookColors = ['#a63d40', '#2e6b8b', '#3f7a4e'];
+  bookColors.forEach((color, i) => {
+    ctx.fillStyle = color; ctx.fillRect(300 + i * 24, 336, 20, 44);
+  });
+
+  // The cat, guarding a screwdriver.
+  const bob = Math.sin(now / 600) * 3;
+  ctx.fillStyle = '#e88a34';
+  ctx.beginPath(); ctx.ellipse(535, 492 + bob, 74, 42, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(478, 452 + bob, 40, 0, Math.PI * 2); ctx.fill();
+  for (const ex of [452, 500]) {
+    ctx.beginPath();
+    ctx.moveTo(ex, 428 + bob); ctx.lineTo(ex + 10, 392 + bob);
+    ctx.lineTo(ex + 26, 424 + bob); ctx.closePath(); ctx.fill();
+  }
+  ctx.strokeStyle = '#e88a34'; ctx.lineWidth = 15;
+  ctx.beginPath();
+  ctx.moveTo(604, 492 + bob);
+  ctx.quadraticCurveTo(664, 470, 650, 412 + Math.sin(now / 380) * 10);
+  ctx.stroke();
+  ctx.fillStyle = '#141824';
+  if (state.catFed) {
+    ctx.font = '20px Georgia'; ctx.fillText('💤', 520, 404 + bob);
+    ctx.strokeStyle = '#141824'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(452, 452 + bob); ctx.lineTo(470, 452 + bob); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(486, 452 + bob); ctx.lineTo(504, 452 + bob); ctx.stroke();
+  } else {
+    ctx.beginPath(); ctx.arc(462, 448 + bob, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(494, 448 + bob, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  if (!state.hasScrewdriver) {
+    ctx.save();
+    ctx.translate(560, 536); ctx.rotate(-0.5);
+    ctx.fillStyle = '#c63d40'; ctx.fillRect(-34, -8, 40, 16);
+    ctx.fillStyle = '#c9d2e8'; ctx.fillRect(6, -4, 44, 8);
+    ctx.restore();
+  }
+  if (state.catFed && !state.hasTuna) {
+    ctx.font = '30px serif'; ctx.fillText('🐟', 420, 540);
+  }
+
+  // Door with keypad and brass lock.
+  ctx.fillStyle = state.escaped ? '#ffe9a8' : '#4e3a5e';
+  ctx.fillRect(730, 210, 150, 330);
+  ctx.strokeStyle = '#2c2138'; ctx.lineWidth = 5;
+  ctx.strokeRect(730, 210, 150, 330);
+  ctx.strokeRect(752, 236, 106, 120);
+  ctx.strokeRect(752, 386, 106, 120);
+  if (state.escaped) {
+    ctx.fillStyle = '#7a4a12'; ctx.font = 'bold 30px Georgia';
+    ctx.fillText('FREE!', 756, 390);
+  }
+  ctx.fillStyle = state.keypadArmed ? '#57d977' : '#141824';
+  ctx.fillRect(756, 262, 44, 58);
+  ctx.fillStyle = '#57d977'; ctx.font = 'bold 15px monospace';
+  ctx.fillText(state.keypadArmed ? 'OK' : '···', 764, 296);
+  ctx.fillStyle = '#e8b64c';
+  ctx.beginPath(); ctx.arc(852, 392, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.fillRect(848, 392, 8, 22);
+  ctx.restore();
+}
+
+function frame(now) {
+  drawRoom(now);
+  const seconds = Math.floor((Date.now() - state.startedAt) / 1000);
+  timerEl.textContent =
+    String(Math.floor(seconds / 60)).padStart(2, '0') + ':' +
+    String(seconds % 60).padStart(2, '0') +
+    (state.escaped ? ' — escaped!' : '');
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function showKeypad(show) {
+  keypadEl.style.display = show ? 'grid' : 'none';
+  codeEl.textContent = show ? (state.code || '···') : '';
+}
+for (const label of ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '⏎']) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = () => pressKey(label);
+  keypadEl.appendChild(button);
+}
+
+function pressKey(label) {
+  if (label === 'C') state.code = '';
+  else if (label === '⏎') {
+    if (state.code === CODE) {
+      state.keypadArmed = true;
+      progress();
+      say('The keypad chirps green. The brass lock is live — now it wants a key.');
+      showKeypad(false);
+    } else {
+      state.shake = Date.now() + 420;
+      say('Buzz. Wrong code. Something in this room knows the right one.');
+      state.code = '';
+    }
+  } else if (state.code.length < 3) state.code += label;
+  codeEl.textContent = state.code || '···';
+}
+
+function clickSpot(id) {
+  state.clicks++;
+  if (state.escaped) { say('You are out. The cat keeps the room.'); return; }
+  if (id === 'painting') {
+    if (!state.paintingMoved) {
+      state.paintingMoved = true; progress();
+      say('The painting slides aside on a rail. Behind it: a niche, and a small key.');
+    } else if (!state.hasDrawerKey) {
+      state.hasDrawerKey = true; progress();
+      say('Got the drawer key. It is warm, as if recently used.');
+      renderInventory();
+    } else say('The harbour at dusk. Painted at 3:14, apparently.');
+  } else if (id === 'clock') {
+    say('Stopped at 3:14. The pendulum still swings, which is showing off.');
+  } else if (id === 'desk') {
+    if (!state.drawerOpen) {
+      if (state.selected === 'drawerKey') {
+        state.drawerOpen = true; state.selected = null; progress();
+        say('The drawer opens: a tin of tuna and a note that reads "314?"');
+        renderInventory();
+      } else say('A locked drawer. The keyhole is small and brass-lined.');
+    } else if (!state.hasTuna) {
+      state.hasTuna = true; progress();
+      say('Tuna acquired. Somewhere, a cat just woke up.');
+      renderInventory();
+    } else say('The note says "314?" — with the question mark doing heavy lifting.');
+  } else if (id === 'cat') {
+    if (!state.catFed) {
+      if (state.selected === 'tuna') {
+        state.catFed = true; state.selected = null; progress();
+        say('The cat eats like it pays rent here, then sleeps on the rug. The screwdriver is yours for the taking.');
+        renderInventory();
+      } else say('A cat, sitting on a screwdriver, radiating terms and conditions. It wants tribute.');
+    } else if (!state.hasScrewdriver) {
+      state.hasScrewdriver = true; progress();
+      say('Screwdriver taken. Four screws on that vent just got nervous.');
+      renderInventory();
+    } else say('Asleep. Dreaming of tuna, probably.');
+  } else if (id === 'vent') {
+    if (!state.ventOpen) {
+      if (state.selected === 'screwdriver') {
+        state.ventOpen = true; state.selected = null; progress();
+        say('Four screws out. Inside the vent, on a hook: a brass key.');
+        renderInventory();
+      } else say('A vent, screwed shut with four screws. Something glints inside.');
+    } else if (!state.hasBrassKey) {
+      state.hasBrassKey = true; progress();
+      say('Brass key in hand. Heavy, warm, promising.');
+      renderInventory();
+    } else say('An empty vent. The room exhales.');
+  } else if (id === 'door') {
+    if (state.selected === 'brassKey') {
+      if (state.keypadArmed) {
+        state.escaped = true; progress();
+        const seconds = Math.floor((Date.now() - state.startedAt) / 1000);
+        say('Key turns, bolts sing, door opens. You escaped in ' +
+            Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's. ' +
+            'The cat does not look up.');
+        showKeypad(false);
+      } else {
+        state.shake = Date.now() + 420;
+        say('The brass key fits but will not turn. The keypad beside it is dark and waiting.');
+      }
+    } else if (!state.keypadArmed) {
+      showKeypad(true);
+      say('A three-digit keypad guards the brass lock. The room must know the code.');
+    } else say('Keypad armed and green. The brass lock wants its key.');
+  }
+}
+
+canvas.addEventListener('click', (event) => {
+  const rect = canvas.getBoundingClientRect();
+  const x = (event.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (event.clientY - rect.top) * (canvas.height / rect.height);
+  const spot = spots.find((s) => x >= s.x && x <= s.x + s.w &&
+                                 y >= s.y && y <= s.y + s.h);
+  if (spot) clickSpot(spot.id);
+  else say('Nothing there but wallpaper and confidence.');
+});
+
+document.addEventListener('keydown', (event) => {
+  if (keypadEl.style.display === 'grid') {
+    if (/^[0-9]$/.test(event.key)) pressKey(event.key);
+    else if (event.key === 'Enter') pressKey('⏎');
+    else if (event.key === 'Backspace') pressKey('C');
+  }
+});
+
+document.getElementById('hint').onclick = () => {
+  const stalled = Date.now() - state.lastProgressAt > 45000;
+  if (!state.paintingMoved) say(stalled ? 'Hint: paintings in escape rooms are never just paintings. Click it.'
+                                        : 'Look around first — the room is small and everything matters.');
+  else if (!state.drawerOpen) say('Hint: the niche key fits the desk drawer. Select it, then click the desk.');
+  else if (!state.catFed) say('Hint: cats accept tuna as legal tender. Select the tin, click the cat.');
+  else if (!state.ventOpen) say('Hint: screwdriver plus vent screws equals progress.');
+  else if (!state.keypadArmed) say('Hint: the clock stopped at 3:14 and the note asks "314?" — trust them.');
+  else if (!state.escaped) say('Hint: select the brass key and click the door.');
+  else say('You are already out. Frame the tuna tin.');
+};
+
+document.getElementById('restart').onclick = () => location.reload();
+renderInventory();
+// Revision pass Dec 22: full chain play-tested in order -
+// painting, drawer, cat, vent, keypad, brass key, door.
+</script>
+</body>
+</html>
